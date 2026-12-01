@@ -11,7 +11,7 @@ Route::get(
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::post(
-        '/admin/categories',
+        '/categories',
         CreerCategorieController::class
     );
 });
