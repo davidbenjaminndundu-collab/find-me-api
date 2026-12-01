@@ -21,6 +21,7 @@ class Paiement extends Model
         'operateur',
         'numero_payeur_masque',
         'reference_operateur',
+        'url_paiement',
         'statut',
         'idempotency_key',
         'initiated_at',
