@@ -12,6 +12,8 @@ use App\Models\Utilisateur;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Response;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class InitierPaiementService
@@ -38,6 +40,13 @@ class InitierPaiementService
                 }
 
                 $this->exigerMemeTentative($existant, $donnees);
+
+                if ($existant->statut === StatutPaiement::Echoue) {
+                    throw new HttpException(
+                        409,
+                        'Cette tentative de paiement a échoué. Utilisez une nouvelle clé.'
+                    );
+                }
 
                 return $existant;
             }
@@ -91,11 +100,17 @@ class InitierPaiementService
             }
 
             $commande = $paiement->commande()->first();
-            $session = $this->creerSessionNyole($client, $commande, [
-                'cle_idempotence' => $paiement->idempotency_key,
-                'operateur' => $paiement->operateur,
-                'numero_payeur' => $donnees['numero_payeur'],
-            ]);
+            try {
+                $session = $this->creerSessionNyole($client, $commande, [
+                    'cle_idempotence' => $paiement->idempotency_key,
+                    'operateur' => $paiement->operateur,
+                    'numero_payeur' => $donnees['numero_payeur'],
+                ]);
+            } catch (RefusDefinitifNyoleException) {
+                $this->enregistrerRefus($paiement);
+
+                throw new HttpException(502, 'Le service de paiement a refusé l\'ouverture.');
+            }
 
             $misAJour = DB::transaction(function () use ($paiement, $session): bool {
                 $verrouille = Paiement::query()
@@ -135,27 +150,35 @@ class InitierPaiementService
 
         $montantCents = (int) bcmul((string) $commande->montant_total, '100', 0);
 
-        $reponse = Http::baseUrl(config('services.nyole.base_url'))
-            ->withToken($secret)
-            ->acceptJson()
-            ->timeout(15)
-            ->withHeaders([
-                'Idempotency-Key' => $donnees['cle_idempotence'],
-            ])
-            ->post('/v1/checkout/sessions', [
-                'amount' => $montantCents,
-                'currency' => 'USD',
-                'customer_name' => trim($client->prenom.' '.$client->nom),
-                'customer_phone' => $donnees['numero_payeur'],
-                'description' => 'Commande '.$commande->reference_commande,
-                'success_url' => config('services.nyole.success_url'),
-                'cancel_url' => config('services.nyole.cancel_url'),
-                'metadata' => [
-                    'id_commande' => (string) $commande->id_commande,
-                    'reference_commande' => $commande->reference_commande,
-                    'operateur' => $donnees['operateur'],
-                ],
-            ]);
+        try {
+            $reponse = Http::baseUrl(config('services.nyole.base_url'))
+                ->withToken($secret)
+                ->acceptJson()
+                ->timeout(15)
+                ->withHeaders([
+                    'Idempotency-Key' => $donnees['cle_idempotence'],
+                ])
+                ->post('/v1/checkout/sessions', [
+                    'amount' => $montantCents,
+                    'currency' => 'USD',
+                    'customer_name' => trim($client->prenom.' '.$client->nom),
+                    'customer_phone' => $donnees['numero_payeur'],
+                    'description' => 'Commande '.$commande->reference_commande,
+                    'success_url' => config('services.nyole.success_url'),
+                    'cancel_url' => config('services.nyole.cancel_url'),
+                    'metadata' => [
+                        'id_commande' => (string) $commande->id_commande,
+                        'reference_commande' => $commande->reference_commande,
+                        'operateur' => $donnees['operateur'],
+                    ],
+                ]);
+        } catch (ConnectionException) {
+            throw new HttpException(502, 'Le service de paiement est indisponible.');
+        }
+
+        if ($this->estRefusDefinitif($reponse)) {
+            throw new RefusDefinitifNyoleException();
+        }
 
         $session = $reponse->json();
 
@@ -172,6 +195,43 @@ class InitierPaiementService
             'id' => (string) $session['id'],
             'url' => (string) $session['url'],
         ];
+    }
+
+    private function estRefusDefinitif(Response $reponse): bool
+    {
+        $statut = $reponse->status();
+
+        return $statut >= 400 && $statut < 500 && ! in_array($statut, [408, 429], true);
+    }
+
+    private function enregistrerRefus(Paiement $paiement): void
+    {
+        DB::transaction(function () use ($paiement): void {
+            $commande = Commande::query()
+                ->where('id_commande', $paiement->id_commande)
+                ->lockForUpdate()
+                ->first();
+
+            $verrouille = Paiement::query()
+                ->where('id_paiement', $paiement->id_paiement)
+                ->lockForUpdate()
+                ->first();
+
+            if ($verrouille === null || $verrouille->statut !== StatutPaiement::Cree) {
+                return;
+            }
+
+            $verrouille->update([
+                'statut' => StatutPaiement::Echoue,
+                'failed_at' => now(),
+            ]);
+
+            if ($commande !== null && $commande->statut === StatutCommande::PaiementEnCours) {
+                $commande->update([
+                    'statut' => StatutCommande::EnAttentePaiement,
+                ]);
+            }
+        });
     }
 
     private function exigerMemeTentative(Paiement $paiement, array $donnees): void
