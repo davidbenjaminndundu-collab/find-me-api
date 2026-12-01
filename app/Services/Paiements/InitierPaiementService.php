@@ -24,6 +24,7 @@ class InitierPaiementService
             $commande = $this->exigerCommandeDuClient($client, $idCommande, verrouiller: true);
 
             $existant = Paiement::query()
+                ->where('id_client', $client->id_utilisateur)
                 ->where('idempotency_key', $donnees['cle_idempotence'])
                 ->lockForUpdate()
                 ->first();
@@ -59,6 +60,7 @@ class InitierPaiementService
 
             $paiement = Paiement::query()->create([
                 'id_commande' => $commande->id_commande,
+                'id_client' => $client -> id_utilisateur,
                 'reference_interne' => $this->referenceInterne(),
                 'montant' => $commande->montant_total,
                 'devise' => 'USD',

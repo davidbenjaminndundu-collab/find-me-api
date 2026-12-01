@@ -218,6 +218,7 @@ class InitierPaiementTest extends TestCase
     {
         $paiement = Paiement::query()->create([
             'id_commande' => $this->commande->id_commande,
+            'id_client' => $this->client->id_utilisateur,
             'reference_interne' => 'PAY-TEST-RESUME-001',
             'montant' => '100.00',
             'devise' => 'USD',
@@ -319,6 +320,7 @@ class InitierPaiementTest extends TestCase
     {
         Paiement::query()->create([
             'id_commande' => $this->commande->id_commande,
+            'id_client'=> $this->client->id_utilisateur,
             'reference_interne' => 'PAY-TEST-FIX-OWNER',
             'montant' => '100.00',
             'devise' => 'USD',
@@ -339,6 +341,64 @@ class InitierPaiementTest extends TestCase
             $this->payload(),
             ['Idempotency-Key' => 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb']
         )->assertNotFound();
+    }
+
+    public function test_la_meme_cle_peut_etre_reutilisee_par_un_autre_client(): void
+    {
+        $cle = '12121212-1212-4121-8121-121212121212';
+
+        Paiement::query()->create([
+            'id_commande' => $this->commande->id_commande,
+            'id_client' => $this->client->id_utilisateur,
+            'reference_interne' => 'PAY-TEST-CLE-CLIENT-A',
+            'montant' => '100.00',
+            'devise' => 'USD',
+            'operateur' => 'mpesa',
+            'numero_payeur_masque' => '+243*****0050',
+            'reference_operateur' => 'sess_client_a',
+            'statut' => StatutPaiement::EnAttente,
+            'idempotency_key' => $cle,
+            'initiated_at' => now(),
+        ]);
+
+        $this->commande->update([
+            'statut' => StatutCommande::PaiementEnCours,
+        ]);
+
+        $commandeAutre = Commande::query()->create([
+            'id_prestataire' => $this->commande->id_prestataire,
+            'id_client' => $this->autreClient->id_utilisateur,
+            'id_annonce' => $this->commande->id_annonce,
+            'reference_commande' => 'CMD-TEST-E01-002',
+            'description_commande' => 'Je souhaite un logo professionnel.',
+            'titre_service' => 'Création de logo',
+            'est_offre_personnalisee' => false,
+            'montant_total' => '100.00',
+            'taux_commission' => '10.00',
+            'montant_commission' => '10.00',
+            'montant_prestataire' => '90.00',
+            'delai_livraison_jours' => 5,
+            'nombre_revisions_incluses' => 2,
+            'nombre_revisions_utilisees' => 0,
+            'livrables_convenus' => 'PNG, SVG et PDF',
+            'statut' => StatutCommande::EnAttentePaiement,
+        ]);
+
+        $this->actingAs($this->autreClient)->postJson(
+            '/api/v1/commandes/'.$commandeAutre->id_commande.'/paiements',
+            $this->payload(),
+            ['Idempotency-Key' => $cle]
+        )->assertStatus(202);
+
+        $this->assertDatabaseCount('paiements', 2);
+        $this->assertDatabaseHas('paiements', [
+            'id_client' => $this->client->id_utilisateur,
+            'idempotency_key' => $cle,
+        ]);
+        $this->assertDatabaseHas('paiements', [
+            'id_client' => $this->autreClient->id_utilisateur,
+            'idempotency_key' => $cle,
+        ]);
     }
 
     private function url(): string
