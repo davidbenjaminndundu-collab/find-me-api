@@ -14,6 +14,7 @@ class Paiement extends Model
 
     protected $fillable = [
         'id_commande',
+        'id_client',
         'reference_interne',
         'montant',
         'devise',
