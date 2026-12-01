@@ -18,6 +18,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Http\Client\ConnectionException;
 use Tests\TestCase;
 
 class InitierPaiementTest extends TestCase
@@ -42,6 +43,8 @@ class InitierPaiementTest extends TestCase
             'services.nyole.success_url' => 'http://localhost:5173/paiement/succes',
             'services.nyole.cancel_url' => 'http://localhost:5173/paiement/annule',
         ]);
+
+        Http::swap(new \Illuminate\Http\Client\Factory);
 
         Http::fake([
             'https://app.nyole.com/api/v1/checkout/sessions' => Http::response([
@@ -402,6 +405,105 @@ class InitierPaiementTest extends TestCase
         ]);
     }
 
+    public function test_un_refus_definitif_permet_un_nouvel_essai(): void
+    {
+        Http::swap(new \Illuminate\Http\Client\Factory);
+        Http::fake([
+            'https://app.nyole.com/api/v1/checkout/sessions' => Http::sequence()
+                ->push(['message' => 'refused'], 400)
+                ->push([
+                    'id' => 'sess_nouvel_essai',
+                    'url' => 'https://app.nyole.com/checkout/sess_nouvel_essai',
+                    'status' => 'pending',
+                ], 201),
+        ]);
+
+        $cleRefusee = '19191919-1919-4191-8191-191919191919';
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cleRefusee]
+        )->assertStatus(502)
+            ->assertJsonPath('message', 'Le service de paiement a refusé l\'ouverture.');
+
+        $this->assertDatabaseHas('paiements', [
+            'idempotency_key' => $cleRefusee,
+            'statut' => StatutPaiement::Echoue->value,
+        ]);
+        $this->assertNotNull(
+            Paiement::query()->where('idempotency_key', $cleRefusee)->first()->failed_at
+        );
+        $this->assertSame(StatutCommande::EnAttentePaiement, $this->commande->fresh()->statut);
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cleRefusee]
+        )->assertStatus(409);
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => '29292929-2929-4292-8292-292929292929']
+        )->assertStatus(202)
+            ->assertJsonPath('statut', 'en_attente')
+            ->assertJsonPath('url_paiement', 'https://app.nyole.com/checkout/sess_nouvel_essai');
+
+        $this->assertDatabaseCount('paiements', 2);
+        $this->assertSame(StatutCommande::PaiementEnCours, $this->commande->fresh()->statut);
+        Http::assertSentCount(2);
+    }
+
+    public function test_un_timeout_reprend_la_meme_tentative(): void
+    {
+        $appel = 0;
+
+        Http::swap(new \Illuminate\Http\Client\Factory);
+
+        Http::fake(function () use (&$appel) {
+            $appel++;
+
+            if ($appel === 1) {
+                throw new ConnectionException('timeout');
+            }
+
+            return Http::response([
+                'id' => 'sess_reprise',
+                'url' => 'https://app.nyole.com/checkout/sess_reprise',
+                'status' => 'pending',
+            ], 201);
+        });
+
+        $cle = '39393939-3939-4393-8393-393939393939';
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cle]
+        )->assertStatus(502)
+            ->assertJsonPath('message', 'Le service de paiement est indisponible.');
+
+        $this->assertDatabaseHas('paiements', [
+            'idempotency_key' => $cle,
+            'statut' => StatutPaiement::Cree->value,
+            'failed_at' => null,
+        ]);
+        $this->assertSame(StatutCommande::PaiementEnCours, $this->commande->fresh()->statut);
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cle]
+        )->assertStatus(202)
+            ->assertJsonPath('id_paiement', Paiement::query()->where('idempotency_key', $cle)->value('id_paiement'))
+            ->assertJsonPath('statut', 'en_attente')
+            ->assertJsonPath('url_paiement', 'https://app.nyole.com/checkout/sess_reprise');
+
+        $this->assertDatabaseCount('paiements', 1);
+        $this->assertSame(2, $appel);
+    }
+
     private function url(): string
     {
         return '/api/v1/commandes/'.$this->commande->id_commande.'/paiements';
@@ -455,6 +557,7 @@ class InitierPaiementTest extends TestCase
             'database.connections.pgsql_verrou' => config('database.connections.pgsql'),
         ]);
         DB::purge('pgsql_verrou');
+        Http::swap(new \Illuminate\Http\Client\Factory);
 
         Http::fake(function () use ($cle) {
             $paiement = Paiement::query()->where('idempotency_key', $cle)->first();
