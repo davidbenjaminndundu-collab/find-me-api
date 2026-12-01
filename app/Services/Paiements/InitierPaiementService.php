@@ -37,9 +37,7 @@ class InitierPaiementService
                     );
                 }
 
-                if ($existant->statut !== StatutPaiement::Cree) {
-                    return $existant;
-                }
+                $this->exigerMemeTentative($existant, $donnees);
 
                 return $existant;
             }
@@ -60,7 +58,7 @@ class InitierPaiementService
 
             $paiement = Paiement::query()->create([
                 'id_commande' => $commande->id_commande,
-                'id_client' => $client -> id_utilisateur,
+                'id_client' => $client->id_utilisateur,
                 'reference_interne' => $this->referenceInterne(),
                 'montant' => $commande->montant_total,
                 'devise' => 'USD',
@@ -83,15 +81,48 @@ class InitierPaiementService
             return $this->presenter($paiement);
         }
 
-        $commande = $paiement->commande;
-        $session = $this->creerSessionNyole($client, $commande, $donnees);
+        DB::select('SELECT pg_advisory_lock(?::bigint)', [$paiement->id_paiement]);
 
-        $paiement->update([
-            'reference_operateur' => $session['id'],
-            'statut' => StatutPaiement::EnAttente,
-        ]);
+        try {
+            $paiement->refresh();
 
-        return $this->presenter($paiement->fresh(), $session['url']);
+            if ($paiement->statut !== StatutPaiement::Cree) {
+                return $this->presenter($paiement);
+            }
+
+            $commande = $paiement->commande()->first();
+            $session = $this->creerSessionNyole($client, $commande, [
+                'cle_idempotence' => $paiement->idempotency_key,
+                'operateur' => $paiement->operateur,
+                'numero_payeur' => $donnees['numero_payeur'],
+            ]);
+
+            $misAJour = DB::transaction(function () use ($paiement, $session): bool {
+                $verrouille = Paiement::query()
+                    ->where('id_paiement', $paiement->id_paiement)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($verrouille === null || $verrouille->statut !== StatutPaiement::Cree) {
+                    return false;
+                }
+
+                $verrouille->update([
+                    'reference_operateur' => $session['id'],
+                    'statut' => StatutPaiement::EnAttente,
+                ]);
+
+                return true;
+            });
+
+            if (! $misAJour) {
+                return $this->presenter($paiement->fresh());
+            }
+
+            return $this->presenter($paiement->fresh(), $session['url']);
+        } finally {
+            DB::select('SELECT pg_advisory_unlock(?::bigint)', [$paiement->id_paiement]);
+        }
     }
 
     private function creerSessionNyole(Utilisateur $client, Commande $commande, array $donnees): array
@@ -141,6 +172,21 @@ class InitierPaiementService
             'id' => (string) $session['id'],
             'url' => (string) $session['url'],
         ];
+    }
+
+    private function exigerMemeTentative(Paiement $paiement, array $donnees): void
+    {
+        $masque = $this->masquerNumero($donnees['numero_payeur']);
+
+        if (
+            $paiement->operateur !== $donnees['operateur']
+            || $paiement->numero_payeur_masque !== $masque
+        ) {
+            throw new HttpException(
+                409,
+                'Un rejeu doit conserver le même opérateur et le même numéro.'
+            );
+        }
     }
 
     private function presenter(Paiement $paiement, ?string $url = null): array
