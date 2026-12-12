@@ -14,12 +14,14 @@ class Paiement extends Model
 
     protected $fillable = [
         'id_commande',
+        'id_client',
         'reference_interne',
         'montant',
         'devise',
         'operateur',
         'numero_payeur_masque',
         'reference_operateur',
+        'url_paiement',
         'statut',
         'idempotency_key',
         'initiated_at',
