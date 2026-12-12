@@ -15,8 +15,10 @@ use App\Models\Paiement;
 use App\Models\ProfilPrestataire;
 use App\Models\Utilisateur;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Http\Client\ConnectionException;
 use Tests\TestCase;
 
 class InitierPaiementTest extends TestCase
@@ -41,6 +43,8 @@ class InitierPaiementTest extends TestCase
             'services.nyole.success_url' => 'http://localhost:5173/paiement/succes',
             'services.nyole.cancel_url' => 'http://localhost:5173/paiement/annule',
         ]);
+
+        Http::swap(new \Illuminate\Http\Client\Factory);
 
         Http::fake([
             'https://app.nyole.com/api/v1/checkout/sessions' => Http::response([
@@ -296,7 +300,10 @@ class InitierPaiementTest extends TestCase
             ],
             ['Idempotency-Key' => '66666666-6666-4666-8666-666666666666']
         )->assertUnprocessable()
-            ->assertJsonValidationErrors(['operateur']);
+         ->assertJsonPath('error', 'validation_error')
+         ->assertJsonPath('message', 'Les données fournies sont invalides.')
+         ->assertJsonValidationErrors(['operateur'], 'details')
+         ->assertJsonValidationErrors(['operateur']);
     }
 
     public function test_la_cle_idempotence_est_obligatoire(): void
@@ -401,6 +408,151 @@ class InitierPaiementTest extends TestCase
         ]);
     }
 
+    public function test_un_refus_definitif_permet_un_nouvel_essai(): void
+    {
+        Http::swap(new \Illuminate\Http\Client\Factory);
+        Http::fake([
+            'https://app.nyole.com/api/v1/checkout/sessions' => Http::sequence()
+                ->push(['message' => 'refused'], 400)
+                ->push([
+                    'id' => 'sess_nouvel_essai',
+                    'url' => 'https://app.nyole.com/checkout/sess_nouvel_essai',
+                    'status' => 'pending',
+                ], 201),
+        ]);
+
+        $cleRefusee = '19191919-1919-4191-8191-191919191919';
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cleRefusee]
+        )->assertStatus(502)
+            ->assertJsonPath('message', 'Le service de paiement a refusé l\'ouverture.');
+
+        $this->assertDatabaseHas('paiements', [
+            'idempotency_key' => $cleRefusee,
+            'statut' => StatutPaiement::Echoue->value,
+        ]);
+        $this->assertNotNull(
+            Paiement::query()->where('idempotency_key', $cleRefusee)->first()->failed_at
+        );
+        $this->assertSame(StatutCommande::EnAttentePaiement, $this->commande->fresh()->statut);
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cleRefusee]
+        )->assertStatus(409);
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => '29292929-2929-4292-8292-292929292929']
+        )->assertStatus(202)
+            ->assertJsonPath('statut', 'en_attente')
+            ->assertJsonPath('url_paiement', 'https://app.nyole.com/checkout/sess_nouvel_essai');
+
+        $this->assertDatabaseCount('paiements', 2);
+        $this->assertSame(StatutCommande::PaiementEnCours, $this->commande->fresh()->statut);
+        Http::assertSentCount(2);
+    }
+
+    public function test_un_timeout_reprend_la_meme_tentative(): void
+    {
+        $appel = 0;
+
+        Http::swap(new \Illuminate\Http\Client\Factory);
+
+        Http::fake(function () use (&$appel) {
+            $appel++;
+
+            if ($appel === 1) {
+                throw new ConnectionException('timeout');
+            }
+
+            return Http::response([
+                'id' => 'sess_reprise',
+                'url' => 'https://app.nyole.com/checkout/sess_reprise',
+                'status' => 'pending',
+            ], 201);
+        });
+
+        $cle = '39393939-3939-4393-8393-393939393939';
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cle]
+        )->assertStatus(502)
+            ->assertJsonPath('message', 'Le service de paiement est indisponible.');
+
+        $this->assertDatabaseHas('paiements', [
+            'idempotency_key' => $cle,
+            'statut' => StatutPaiement::Cree->value,
+            'failed_at' => null,
+        ]);
+        $this->assertSame(StatutCommande::PaiementEnCours, $this->commande->fresh()->statut);
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cle]
+        )->assertStatus(202)
+            ->assertJsonPath('id_paiement', Paiement::query()->where('idempotency_key', $cle)->value('id_paiement'))
+            ->assertJsonPath('statut', 'en_attente')
+            ->assertJsonPath('url_paiement', 'https://app.nyole.com/checkout/sess_reprise');
+
+        $this->assertDatabaseCount('paiements', 1);
+        $this->assertSame(2, $appel);
+    }
+
+    public function test_une_cle_non_uuid_est_acceptee(): void
+    {
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => 'cle-client-001']
+        )->assertStatus(202)
+            ->assertJsonPath('url_paiement', 'https://app.nyole.com/checkout/sess_test_e01');
+
+        $this->assertDatabaseHas('paiements', [
+            'idempotency_key' => 'cle-client-001',
+            'url_paiement' => 'https://app.nyole.com/checkout/sess_test_e01',
+        ]);
+    }
+
+    public function test_un_rejeu_renvoie_le_lien_nyole_enregistre(): void
+    {
+        Paiement::query()->create([
+            'id_commande' => $this->commande->id_commande,
+            'id_client' => $this->client->id_utilisateur,
+            'reference_interne' => 'PAY-LIEN-EXACT',
+            'montant' => '100.00',
+            'devise' => 'USD',
+            'operateur' => 'mpesa',
+            'numero_payeur_masque' => '+243*****0050',
+            'reference_operateur' => 'sess_replay',
+            'url_paiement' => 'https://pay.nyole.example/c/lien-exact',
+            'statut' => StatutPaiement::EnAttente,
+            'idempotency_key' => 'cle-rejeu-lien',
+            'initiated_at' => now(),
+        ]);
+
+        $this->commande->update([
+            'statut' => StatutCommande::PaiementEnCours,
+        ]);
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => 'cle-rejeu-lien']
+        )->assertStatus(202)
+            ->assertJsonPath('url_paiement', 'https://pay.nyole.example/c/lien-exact');
+
+        Http::assertNothingSent();
+    }
+
     private function url(): string
     {
         return '/api/v1/commandes/'.$this->commande->id_commande.'/paiements';
@@ -412,5 +564,109 @@ class InitierPaiementTest extends TestCase
             'operateur' => 'mpesa',
             'numero_payeur' => '+243810000050',
         ];
+    }
+
+    public function test_un_rejeu_avec_un_autre_operateur_est_refuse(): void
+    {
+        $this->preparerTentative('ffffffff-ffff-4fff-8fff-ffffffffffff');
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            [
+                'operateur' => 'airtel_money',
+                'numero_payeur' => '+243810000050',
+            ],
+            ['Idempotency-Key' => 'ffffffff-ffff-4fff-8fff-ffffffffffff']
+        )->assertStatus(409);
+
+        Http::assertNothingSent();
+    }
+
+    public function test_un_rejeu_avec_un_autre_numero_est_refuse(): void
+    {
+        $this->preparerTentative('abababab-abab-4aba-8aba-abababababab');
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            [
+                'operateur' => 'mpesa',
+                'numero_payeur' => '+243810000051',
+            ],
+            ['Idempotency-Key' => 'abababab-abab-4aba-8aba-abababababab']
+        )->assertStatus(409);
+
+        Http::assertNothingSent();
+    }
+
+    public function test_une_seule_requete_appelle_nyole(): void
+    {
+        $cle = 'cdcdcdcd-cdcd-4cdc-8cdc-cdcdcdcdcdcd';
+
+        config([
+            'database.connections.pgsql_verrou' => config('database.connections.pgsql'),
+        ]);
+        DB::purge('pgsql_verrou');
+        Http::swap(new \Illuminate\Http\Client\Factory);
+
+        Http::fake(function () use ($cle) {
+            $paiement = Paiement::query()->where('idempotency_key', $cle)->first();
+            $ligne = DB::connection('pgsql_verrou')->selectOne(
+                'SELECT CASE WHEN pg_try_advisory_lock(?::bigint) THEN 1 ELSE 0 END AS pris',
+                [$paiement->id_paiement]
+            );
+
+            if ((int) $ligne->pris === 1) {
+                DB::connection('pgsql_verrou')->select(
+                    'SELECT pg_advisory_unlock(?::bigint)',
+                    [$paiement->id_paiement]
+                );
+            }
+
+            $this->assertSame(0, (int) $ligne->pris);
+
+            $paiement->update([
+                'statut' => StatutPaiement::EnAttente,
+                'reference_operateur' => 'sess_deja_pris',
+            ]);
+
+            return Http::response([
+                'id' => 'sess_trop_tard',
+                'url' => 'https://app.nyole.com/checkout/sess_trop_tard',
+                'status' => 'pending',
+            ], 201);
+        });
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => $cle]
+        )->assertStatus(202);
+
+        $this->assertDatabaseHas('paiements', [
+            'idempotency_key' => $cle,
+            'reference_operateur' => 'sess_deja_pris',
+            'statut' => StatutPaiement::EnAttente->value,
+        ]);
+    }
+
+    private function preparerTentative(string $cle): void
+    {
+        Paiement::query()->create([
+            'id_commande' => $this->commande->id_commande,
+            'id_client' => $this->client->id_utilisateur,
+            'reference_interne' => 'PAY-'.substr($cle, 0, 8),
+            'montant' => '100.00',
+            'devise' => 'USD',
+            'operateur' => 'mpesa',
+            'numero_payeur_masque' => '+243*****0050',
+            'reference_operateur' => null,
+            'statut' => StatutPaiement::Cree,
+            'idempotency_key' => $cle,
+            'initiated_at' => now(),
+        ]);
+
+        $this->commande->update([
+            'statut' => StatutCommande::PaiementEnCours,
+        ]);
     }
 }
