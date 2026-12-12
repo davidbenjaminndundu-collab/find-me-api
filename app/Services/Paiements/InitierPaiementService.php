@@ -124,17 +124,15 @@ class InitierPaiementService
 
                 $verrouille->update([
                     'reference_operateur' => $session['id'],
+                    'url_paiement' => $session['url'],
                     'statut' => StatutPaiement::EnAttente,
                 ]);
 
                 return true;
             });
 
-            if (! $misAJour) {
-                return $this->presenter($paiement->fresh());
-            }
+            return $this->presenter($paiement->fresh());
 
-            return $this->presenter($paiement->fresh(), $session['url']);
         } finally {
             DB::select('SELECT pg_advisory_unlock(?::bigint)', [$paiement->id_paiement]);
         }
@@ -253,7 +251,7 @@ class InitierPaiementService
     {
         return [
             'paiement' => $paiement,
-            'url_paiement' => $url ?? 'https://app.nyole.com/checkout/'.$paiement->reference_operateur,
+            'url_paiement' => $url ?? $paiement->url_paiement,
         ];
     }
 

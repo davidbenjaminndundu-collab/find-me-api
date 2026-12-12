@@ -300,7 +300,10 @@ class InitierPaiementTest extends TestCase
             ],
             ['Idempotency-Key' => '66666666-6666-4666-8666-666666666666']
         )->assertUnprocessable()
-            ->assertJsonValidationErrors(['operateur']);
+         ->assertJsonPath('error', 'validation_error')
+         ->assertJsonPath('message', 'Les données fournies sont invalides.')
+         ->assertJsonValidationErrors(['operateur'], 'details')
+         ->assertJsonValidationErrors(['operateur']);
     }
 
     public function test_la_cle_idempotence_est_obligatoire(): void
@@ -502,6 +505,52 @@ class InitierPaiementTest extends TestCase
 
         $this->assertDatabaseCount('paiements', 1);
         $this->assertSame(2, $appel);
+    }
+
+    public function test_une_cle_non_uuid_est_acceptee(): void
+    {
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => 'cle-client-001']
+        )->assertStatus(202)
+            ->assertJsonPath('url_paiement', 'https://app.nyole.com/checkout/sess_test_e01');
+
+        $this->assertDatabaseHas('paiements', [
+            'idempotency_key' => 'cle-client-001',
+            'url_paiement' => 'https://app.nyole.com/checkout/sess_test_e01',
+        ]);
+    }
+
+    public function test_un_rejeu_renvoie_le_lien_nyole_enregistre(): void
+    {
+        Paiement::query()->create([
+            'id_commande' => $this->commande->id_commande,
+            'id_client' => $this->client->id_utilisateur,
+            'reference_interne' => 'PAY-LIEN-EXACT',
+            'montant' => '100.00',
+            'devise' => 'USD',
+            'operateur' => 'mpesa',
+            'numero_payeur_masque' => '+243*****0050',
+            'reference_operateur' => 'sess_replay',
+            'url_paiement' => 'https://pay.nyole.example/c/lien-exact',
+            'statut' => StatutPaiement::EnAttente,
+            'idempotency_key' => 'cle-rejeu-lien',
+            'initiated_at' => now(),
+        ]);
+
+        $this->commande->update([
+            'statut' => StatutCommande::PaiementEnCours,
+        ]);
+
+        $this->actingAs($this->client)->postJson(
+            $this->url(),
+            $this->payload(),
+            ['Idempotency-Key' => 'cle-rejeu-lien']
+        )->assertStatus(202)
+            ->assertJsonPath('url_paiement', 'https://pay.nyole.example/c/lien-exact');
+
+        Http::assertNothingSent();
     }
 
     private function url(): string
