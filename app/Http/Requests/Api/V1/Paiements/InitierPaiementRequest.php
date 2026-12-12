@@ -24,7 +24,8 @@ class InitierPaiementRequest extends FormRequest
         return [
             'cle_idempotence' => [
                 'required',
-                'uuid',
+                'string',
+                'max:100',
             ],
             'operateur' => [
                 'required',
@@ -48,7 +49,7 @@ class InitierPaiementRequest extends FormRequest
         return [
             'cle_idempotence.required' =>
                 'La clé d’idempotence est obligatoire.',
-            'cle_idempotence.uuid' =>
+            'cle_idempotence.max' =>
                 'La clé d’idempotence est invalide.',
             'operateur.required' =>
                 'L’opérateur est obligatoire.',
