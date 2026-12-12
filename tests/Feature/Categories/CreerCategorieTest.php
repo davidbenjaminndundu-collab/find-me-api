@@ -48,7 +48,7 @@ class CreerCategorieTest extends TestCase
     public function test_un_admin_peut_creer_une_categorie(): void
     {
         $response = $this->actingAs($this->admin)->postJson(
-            '/api/v1/admin/categories',
+            '/api/v1/categories',
             [
                 'nom' => 'Développement web',
                 'description' => 'Sites et applications',
@@ -72,7 +72,7 @@ class CreerCategorieTest extends TestCase
     public function test_est_active_peut_etre_defini_a_false(): void
     {
         $this->actingAs($this->admin)->postJson(
-            '/api/v1/admin/categories',
+            '/api/v1/categories',
             [
                 'nom' => 'Brouillon catégorie',
                 'est_active' => false,
@@ -83,7 +83,7 @@ class CreerCategorieTest extends TestCase
 
     public function test_un_visiteur_ne_peut_pas_creer_une_categorie(): void
     {
-        $this->postJson('/api/v1/admin/categories', [
+        $this->postJson('/api/v1/categories', [
             'nom' => 'Graphisme',
         ])->assertUnauthorized();
     }
@@ -91,7 +91,7 @@ class CreerCategorieTest extends TestCase
     public function test_un_client_ne_peut_pas_creer_une_categorie(): void
     {
         $this->actingAs($this->client)->postJson(
-            '/api/v1/admin/categories',
+            '/api/v1/categories',
             ['nom' => 'Graphisme']
         )->assertForbidden();
     }
@@ -99,7 +99,7 @@ class CreerCategorieTest extends TestCase
     public function test_un_nom_manquant_est_refuse(): void
     {
         $this->actingAs($this->admin)->postJson(
-            '/api/v1/admin/categories',
+            '/api/v1/categories',
             ['description' => 'Sans nom']
         )->assertUnprocessable()
             ->assertJsonValidationErrors(['nom']);
@@ -113,7 +113,7 @@ class CreerCategorieTest extends TestCase
         ]);
 
         $this->actingAs($this->admin)->postJson(
-            '/api/v1/admin/categories',
+            '/api/v1/categories',
             ['nom' => 'Graphisme']
         )->assertUnprocessable()
             ->assertJsonValidationErrors(['nom']);
